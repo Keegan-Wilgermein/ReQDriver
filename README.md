@@ -21,6 +21,7 @@ It is not BlackHole and uses none of its name or branding.
 | `'ReQr'` | Rate lock, in Hz (0 = off). While locked, only that rate is offered, and other rates are refused. |
 | `'ReQa'` | Whether anything playing to the output is audible, above −80 dBFS, with a 150 ms hold. |
 | `'ReQA'` | Each app playing to the output: `{pid, bundle, audible}`. |
+| `'ReQm'` | Apps routed onto their own lanes: an array of `{pids, lane, width}`. A routed app is taken out of the mix and carried on lanes `lane…lane+width-1` of the loopback, after its main channels. Routes only apply while the loopback is being read, so with nothing reading it every app is heard as normal. |
 | `'ReQv'` | The driver's version. |
 | Preferred channel layout | The speaker on each channel. Settable, and kept across restarts. |
 | IO buffer size | Standard and handled by CoreAudio: set it per process on the loopback. |
@@ -28,6 +29,9 @@ It is not BlackHole and uses none of its name or branding.
 Custom properties are CFPropertyLists on the output device (UID
 `ReQ_Output_UID`). The loopback's UID is `ReQ_Loopback_UID`; it's hidden, so
 find it with `kAudioHardwarePropertyTranslateUIDToDevice`.
+
+The loopback carries 64 lanes after the output's channels, so it's always 64
+channels wider than the output. Lanes nothing is routed to are silent.
 
 The channel count and sample rate are kept across CoreAudio restarts. The
 latency and rate lock aren't, because they belong to whatever set them.
