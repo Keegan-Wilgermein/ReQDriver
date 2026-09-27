@@ -1,14 +1,16 @@
-BlackHole © 2019–2026 Existential Audio Inc.
+ReQDriver
+Copyright (C) 2026 Keegan Wilgermein
 
-The BlackHole source code is licensed under the GNU General Public License v3.0. See the license text below.
+Derived from BlackHole, Copyright (C) 2019-2026 Existential Audio Inc.
+(https://github.com/ExistentialAudio/BlackHole), licensed under the GNU General
+Public License v3.0. ReQDriver is a modified version and is not BlackHole; it
+uses none of BlackHole's name, logo or branding.
 
-Official compiled BlackHole binaries and installers distributed by Existential Audio Inc. are Copyright © 2019–2026 Existential Audio Inc. All rights reserved.
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, version 3 of the License. It is distributed WITHOUT ANY WARRANTY;
+see the license text below for details.
 
-The BlackHole name, logo, package design, artwork, trademarks, and related branding are the property of Existential Audio Inc. All rights reserved.
-
-The GNU General Public License v3.0 does not grant permission to use the BlackHole name, logo, trademarks, or branding for modified versions, unofficial builds, or third-party distributions without prior written permission from Existential Audio Inc.
-                   
-                   
                     GNU GENERAL PUBLIC LICENSE
                        Version 3, 29 June 2007
 

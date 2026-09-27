@@ -1,0 +1,4 @@
+#!/bin/sh
+# CoreAudio only loads a new driver when it restarts.
+killall coreaudiod
+exit 0

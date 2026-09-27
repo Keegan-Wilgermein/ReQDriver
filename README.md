@@ -1,0 +1,54 @@
+# ReQDriver
+
+A macOS audio driver (an AudioServerPlugIn) that publishes two devices:
+
+- **Re-Q:** an output that apps play to. It's the one in Sound settings.
+- **Re-Q Loopback:** a hidden input carrying the same audio, for a host app to
+  read back, process, and play to real outputs.
+
+It's derived from [BlackHole](https://github.com/ExistentialAudio/BlackHole)
+by Existential Audio, and licensed under the GNU GPL v3 (see `LICENSE`).
+It is not BlackHole and uses none of its name or branding.
+
+## Added Properties
+
+| Property | What |
+|---|---|
+| Stream format | 1–256 channels at any supported rate, set like any device's format. Both devices change together. |
+| `kAudioDevicePropertyLatency` / `'ReQl'` | The presentation latency players see and delay video by. A host that adds its own delay (processing, Bluetooth outputs) sets it to the total, so video stays in sync. |
+| Volume and mute | Report 0.999 and unmuted, and never touch the audio. A volume or mute key moves them for a moment, and they go back 100 ms after the last press. Each press is reported as `'ReQk'`. |
+| `'ReQk'` | `{seq, direction}`: the last volume or mute key press, as up, down or mute. `seq` counts presses, so repeats in the same direction all come through. |
+| `'ReQr'` | Rate lock, in Hz (0 = off). While locked, only that rate is offered, and other rates are refused. |
+| `'ReQa'` | Whether anything playing to the output is audible, above −80 dBFS, with a 150 ms hold. |
+| `'ReQA'` | Each app playing to the output: `{pid, bundle, audible}`. |
+| `'ReQv'` | The driver's version. |
+| Preferred channel layout | The speaker on each channel. Settable, and kept across restarts. |
+| IO buffer size | Standard and handled by CoreAudio: set it per process on the loopback. |
+
+Custom properties are CFPropertyLists on the output device (UID
+`ReQ_Output_UID`). The loopback's UID is `ReQ_Loopback_UID`; it's hidden, so
+find it with `kAudioHardwarePropertyTranslateUIDToDevice`.
+
+The channel count and sample rate are kept across CoreAudio restarts. The
+latency and rate lock aren't, because they belong to whatever set them.
+
+## Building
+
+```
+make            # build/ReQ.driver
+make debug      # with logging to the system log ("ReQDriver:")
+make sign       # sign with your Developer ID Application identity
+make notarize   # sign, notarize and staple (needs NOTARY_KEYCHAIN_PROFILE)
+make pkg        # signed installer; notarized when NOTARY_KEYCHAIN_PROFILE is set
+```
+
+macOS won't load the driver unless it's signed and notarized.
+
+## Installing
+
+```
+./install.sh    # copies build/ReQ.driver into /Library/Audio/Plug-Ins/HAL and restarts CoreAudio
+./uninstall.sh
+```
+
+Both need admin rights.
