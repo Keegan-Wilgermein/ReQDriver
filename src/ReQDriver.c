@@ -17,7 +17,7 @@
     - a presentation latency Re-Q sets ('ReQl'), so players delay video to
       match what's really playing;
     - volume and mute controls that never change the audio: a key press is
-      refused and reported as an event ('ReQk') instead;
+      reported as an event ('ReQk') instead, for Re-Q to act on;
     - a sample-rate lock ('ReQr');
     - whether anything is playing ('ReQa'), and which apps are ('ReQA');
     - apps routed onto their own lanes ('ReQm'): taken out of the mix and
@@ -122,6 +122,9 @@ static const Float32 kAudiblePeak = 1e-4f;
 #define kLanes 64
 #define kMaxRoutes 16
 #define kMaxRoutePids 16
+// How long an app takes to move between the mix and its lanes, so a route
+// changing is a crossfade rather than a cut.
+#define kRouteRampMs 40
 
 static const Float64 kSampleRates[] = {8000, 16000, 24000, 44100, 48000, 88200, 96000,
                                        176400, 192000, 352800, 384000, 705600, 768000};
@@ -148,8 +151,8 @@ static UInt32 gLatencyFrames = 0;
 static AudioChannelLabel gLayout[kMaxChannels];
 
 // Volume keys: the last press, and the level and mute the controls report.
-// A press moves them for a moment (see take_key); they settle back to
-// kVolume_Fixed and unmuted.
+// A volume press moves the level for a moment (see take_key); it settles back
+// to kVolume_Fixed. The mute stays where it's set.
 static UInt64 gKeySeq = 0;
 static CFStringRef gKeyDirection = NULL;
 static Float32 gVolume = 0.999f;
@@ -204,6 +207,12 @@ struct Client
     // Its route: the first lane (-1 for none) and how many.
     _Atomic SInt32 lane;
     _Atomic UInt32 width;
+    // Where the IO thread has it, which only the IO thread touches: the lanes
+    // it's on (or fading off), and how far onto them it is, 0 (all in the mix)
+    // to 1 (all on the lanes).
+    SInt32 ioLane;
+    UInt32 ioWidth;
+    Float32 ioGain;
 };
 static struct Client gClients[kMaxClients];
 
@@ -837,6 +846,9 @@ static OSStatus ReQ_AddDeviceClient(AudioServerPlugInDriverRef inDriver, AudioOb
             atomic_store_explicit(&theClient->peakBits, 0, memory_order_relaxed);
             theClient->audible = false;
             theClient->lastLoud = 0;
+            theClient->ioLane = -1;
+            theClient->ioWidth = 0;
+            theClient->ioGain = 0.0f;
             route_client(theClient);
             atomic_store_explicit(&theClient->clientID, inClientInfo->mClientID, memory_order_release);
             break;
@@ -1387,6 +1399,9 @@ static CFPropertyListRef copy_custom_property(AudioObjectPropertySelector inSele
             CFNumberRef theSeqNumber = CFNumberCreate(NULL, kCFNumberSInt64Type, &theSeq);
             CFDictionarySetValue(theEvent, CFSTR("seq"), theSeqNumber);
             CFDictionarySetValue(theEvent, CFSTR("direction"), gKeyDirection);
+            // Where the mute is now, so a listener can follow it rather than
+            // toggle and drift.
+            CFDictionarySetValue(theEvent, CFSTR("muted"), gMute != 0 ? kCFBooleanTrue : kCFBooleanFalse);
             pthread_mutex_unlock(&gStateMutex);
             CFRelease(theSeqNumber);
             theAnswer = theEvent;
@@ -2169,25 +2184,21 @@ static OSStatus take_key(AudioObjectID inControl, CFStringRef inDirection, Float
       }
       notify_one(kObjectID_Device, kReQProperty_KeyEvent);
     });
-    // Settle, unless another press came in meanwhile.
+    // The level settles back, unless another press came in meanwhile, so the
+    // next key steps from the fixed level. The mute stays where it was set:
+    // it's Re-Q's mute, and macOS shows and toggles it from there.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kKeySettleMs * NSEC_PER_MSEC), gNotifyQueue, ^{
       pthread_mutex_lock(&gStateMutex);
       bool theLatest = theGeneration == gSettleGeneration;
       bool theLevelMoved = gVolume != kVolume_Fixed;
-      bool theMuteMoved = gMute != 0;
       if (theLatest)
       {
           gVolume = kVolume_Fixed;
-          gMute = 0;
       }
       pthread_mutex_unlock(&gStateMutex);
       if (theLatest && theLevelMoved)
       {
           notify(kObjectID_Volume_Output, 2, kLevelAddresses);
-      }
-      if (theLatest && theMuteMoved)
-      {
-          notify(kObjectID_Mute_Output, 1, &kMuteAddress);
       }
     });
     return 0;
@@ -2237,8 +2248,8 @@ static OSStatus set_control_property(AudioObjectID inObjectID, const AudioObject
             {
                 return kAudioHardwareBadPropertySizeError;
             }
-            // Any change is a press of the mute key: pressing it again while
-            // the first still shows unmutes, which is a press too.
+            // Any change is a press of the mute key (or the menu bar's mute),
+            // and the mute stays as set: pressing again unmutes.
             UInt32 theRequested = *(const UInt32*)inData != 0;
             pthread_mutex_lock(&gStateMutex);
             UInt32 theCurrent = gMute;
@@ -2619,6 +2630,64 @@ static void lanes_add(Float64 inSampleTime, UInt32 inFrames, UInt32 inChannels, 
     }
 }
 
+// Moves one block of a client between the mix and its lanes. It ramps from
+// where it is toward where it's wanted (lane `inLane`, or -1 for the mix) over
+// kRouteRampMs, and only changes lanes once it's fully back in the mix.
+static void route_block(struct Client* ioClient, SInt32 inLane, UInt32 inWidth, Float64 inSampleTime, UInt32 inFrames, UInt32 inChannels, Float32* ioBuffer)
+{
+    if (inLane != ioClient->ioLane && ioClient->ioGain <= 0.0f)
+    {
+        ioClient->ioLane = inLane;
+        ioClient->ioWidth = inWidth;
+    }
+    SInt32 theLane = ioClient->ioLane;
+    if (theLane < 0)
+    {
+        return;
+    }
+    Float32 theTarget = inLane == theLane ? 1.0f : 0.0f;
+    Float32 theGain = ioClient->ioGain;
+    UInt32 theWidth = ioClient->ioWidth < inChannels ? ioClient->ioWidth : inChannels;
+    theWidth = theWidth < kLanes - (UInt32)theLane ? theWidth : kLanes - (UInt32)theLane;
+
+    // Settled on the lanes: the whole block goes there.
+    if (theGain >= 1.0f && theTarget >= 1.0f)
+    {
+        lanes_add(inSampleTime, inFrames, inChannels, ioBuffer, (UInt32)theLane, theWidth);
+        vDSP_vclr(ioBuffer, 1, inFrames * inChannels);
+        return;
+    }
+
+    Float32 theStep = 1.0f / ((Float32)kRouteRampMs / 1000.0f * (Float32)gSampleRate);
+    for (UInt32 f = 0; f < inFrames; f++)
+    {
+        if (theGain < theTarget)
+        {
+            theGain = theGain + theStep < theTarget ? theGain + theStep : theTarget;
+        }
+        else if (theGain > theTarget)
+        {
+            theGain = theGain - theStep > theTarget ? theGain - theStep : theTarget;
+        }
+        Float32* theFrame = ioBuffer + (size_t)f * inChannels;
+        Float32* theLanes = gLanes + (((UInt64)inSampleTime + f) % kRingFrames) * kLanes + theLane;
+        for (UInt32 c = 0; c < theWidth; c++)
+        {
+            theLanes[c] += theFrame[c] * theGain;
+        }
+        for (UInt32 c = 0; c < inChannels; c++)
+        {
+            theFrame[c] *= 1.0f - theGain;
+        }
+    }
+    ioClient->ioGain = theGain;
+    if (theGain <= 0.0f)
+    {
+        // Back in the mix: free to take a new route next block.
+        ioClient->ioLane = -1;
+    }
+}
+
 // Reads the loopback at `inSampleTime`: each frame's main channels from the
 // ring, then its lanes, which are cleared as they're read so the next lap
 // starts clean. With `inSilent`, the main channels are silence and the lanes
@@ -2680,14 +2749,11 @@ static OSStatus ReQ_DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioObje
                 // while something reads them: with Re-Q gone, it's heard as
                 // normal.
                 SInt32 theLane = atomic_load_explicit(&theClient->lane, memory_order_acquire);
-                if (theLane >= 0 && gLoopbackIORunning > 0)
+                if (gLoopbackIORunning == 0)
                 {
-                    UInt32 theWidth = atomic_load_explicit(&theClient->width, memory_order_relaxed);
-                    theWidth = theWidth < theChannels ? theWidth : theChannels;
-                    theWidth = theWidth < kLanes - (UInt32)theLane ? theWidth : kLanes - (UInt32)theLane;
-                    lanes_add(inIOCycleInfo->mOutputTime.mSampleTime, inIOBufferFrameSize, theChannels, theBuffer, (UInt32)theLane, theWidth);
-                    vDSP_vclr(theBuffer, 1, theSamples);
+                    theLane = -1;
                 }
+                route_block(theClient, theLane, atomic_load_explicit(&theClient->width, memory_order_relaxed), inIOCycleInfo->mOutputTime.mSampleTime, inIOBufferFrameSize, theChannels, theBuffer);
             }
             break;
         }

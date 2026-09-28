@@ -16,8 +16,8 @@ It is not BlackHole and uses none of its name or branding.
 |---|---|
 | Stream format | 1–256 channels at any supported rate, set like any device's format. Both devices change together. |
 | `kAudioDevicePropertyLatency` / `'ReQl'` | The presentation latency players see and delay video by. A host that adds its own delay (processing, Bluetooth outputs) sets it to the total, so video stays in sync. |
-| Volume and mute | Report 0.999 and unmuted, and never touch the audio. A volume or mute key moves them for a moment, and they go back 100 ms after the last press. Each press is reported as `'ReQk'`. |
-| `'ReQk'` | `{seq, direction}`: the last volume or mute key press, as up, down or mute. `seq` counts presses, so repeats in the same direction all come through. |
+| Volume and mute | Never touch the audio. The volume reports 0.999: a volume key moves it for a moment, and it goes back 100 ms after the last press. The mute stays where it's set, so macOS shows it and the mute key toggles it. Each press is reported as `'ReQk'`. |
+| `'ReQk'` | `{seq, direction, muted}`: the last volume or mute key press, as up, down or mute, and where the mute is now. `seq` counts presses, so repeats in the same direction all come through. |
 | `'ReQr'` | Rate lock, in Hz (0 = off). While locked, only that rate is offered, and other rates are refused. |
 | `'ReQa'` | Whether anything playing to the output is audible, above −80 dBFS, with a 150 ms hold. |
 | `'ReQA'` | Each app playing to the output: `{pid, bundle, audible}`. |
