@@ -30,8 +30,11 @@ Custom properties are CFPropertyLists on the output device (UID
 `ReQ_Output_UID`). The loopback's UID is `ReQ_Loopback_UID`; it's hidden, so
 find it with `kAudioHardwarePropertyTranslateUIDToDevice`.
 
-The loopback carries 64 lanes after the output's channels, so it's always 64
-channels wider than the output. Lanes nothing is routed to are silent.
+The loopback carries lanes after the output's channels: four times the
+output's channel count, at most 256, so four apps fit at the output's full
+width up to 64 channels (two at 128, one at 256). The lane count is the
+loopback's width minus the output's. Lanes nothing is routed to are silent,
+and a route past the lanes there are now carries nothing until it's set again.
 
 The channel count and sample rate are kept across CoreAudio restarts. The
 latency and rate lock aren't, because they belong to whatever set them.

@@ -117,9 +117,11 @@ static const Float32 kAudiblePeak = 1e-4f;
 
 #define kMaxClients 64
 
-// The loopback carries this many lanes after the main channels, for apps
-// routed onto their own ('ReQm'). Fixed, so routing never changes its format.
-#define kLanes 64
+// The loopback carries lanes after the main channels, for apps routed onto
+// their own ('ReQm'): room for kLaneApps apps as wide as the output, up to
+// kMaxLanes in all (see lane_count).
+#define kLaneApps 4
+#define kMaxLanes 256
 #define kMaxRoutes 16
 #define kMaxRoutePids 16
 // How long an app takes to move between the mix and its lanes, so a route
@@ -166,17 +168,25 @@ static UInt32 gLoopbackIORunning = 0;
 static Float64 gHostTicksPerFrame = 0.0;
 static UInt64 gNumberTimeStamps = 0;
 static UInt64 gAnchorHostTime = 0;
-static Float64 gLastOutputSampleTime = 0.0;
+// The end of the last block written to the ring. Stored (release) after the
+// ring and lanes are written, and loaded (acquire) before the loopback reads
+// them, so the reader sees every write up to it.
+static _Atomic(Float64) gLastOutputSampleTime = 0.0;
 
 // The ring: kRingFrames of up to kMaxChannels, laid out at the live channel
 // count. Allocated once at full size, so a channel change can't leave a reader
 // past its end.
 static Float32* gRing = NULL;
 
-// The lanes: kRingFrames of kLanes, written (added) by routed apps at their
-// output time and cleared as the loopback reads them, so each lap starts
-// clean.
+// The lanes: kRingFrames of up to kMaxLanes, laid out at the live lane count
+// (allocated once at full size, like the ring), written (added) by routed
+// apps at their output time. Each frame is stamped with the sample time it holds (+1, so 0
+// is never written): the first write for a new time clears it, and the
+// loopback reads a frame whose stamp isn't its own time as silence. Nothing
+// depends on the reader clearing them, so a skipped or late cycle on either
+// side can't leave a lap-old block to play again.
 static Float32* gLanes = NULL;
+static UInt64* gLaneStamps = NULL;
 
 // Where routed apps go: each route's processes, and its lanes.
 struct Route
@@ -287,11 +297,31 @@ static bool is_device(AudioObjectID inObjectID)
     return inObjectID == kObjectID_Device || inObjectID == kObjectID_Loopback;
 }
 
+// How many lanes the loopback carries with `inChannels` main channels:
+// kLaneApps times as many, at most kMaxLanes.
+static UInt32 lane_count(UInt32 inChannels)
+{
+    return inChannels * kLaneApps < kMaxLanes ? inChannels * kLaneApps : kMaxLanes;
+}
+
 // How many channels a device carries: the loopback has the lanes too. Read
 // with gStateMutex held, or where a stale count does no harm.
 static UInt32 device_channels(AudioObjectID inDevice)
 {
-    return inDevice == kObjectID_Loopback ? gChannels + kLanes : gChannels;
+    return inDevice == kObjectID_Loopback ? gChannels + lane_count(gChannels) : gChannels;
+}
+
+// The main channels of a loopback `inTotal` wide, or 0 when no count gives it.
+static UInt32 loopback_main_channels(UInt32 inTotal)
+{
+    for (UInt32 theChannels = kMinChannels; theChannels <= kMaxChannels; theChannels++)
+    {
+        if (theChannels + lane_count(theChannels) == inTotal)
+        {
+            return theChannels;
+        }
+    }
+    return 0;
 }
 
 static bool is_stream(AudioObjectID inObjectID)
@@ -564,7 +594,7 @@ static bool parse_routes(CFPropertyListRef inList, struct Route* outRoutes, UInt
         CFTypeRef thePids = CFDictionaryGetValue((CFDictionaryRef)theEntry, CFSTR("pids"));
         if (!number_value(CFDictionaryGetValue((CFDictionaryRef)theEntry, CFSTR("lane")), kCFNumberSInt32Type, &theLane)
             || !number_value(CFDictionaryGetValue((CFDictionaryRef)theEntry, CFSTR("width")), kCFNumberSInt32Type, &theWidth)
-            || theLane < 0 || theWidth < 1 || theLane + theWidth > kLanes
+            || theLane < 0 || theWidth < 1 || theLane + theWidth > kMaxLanes
             || thePids == NULL || CFGetTypeID(thePids) != CFArrayGetTypeID()
             || CFArrayGetCount((CFArrayRef)thePids) > kMaxRoutePids)
         {
@@ -805,10 +835,11 @@ static OSStatus ReQ_Initialize(AudioServerPlugInDriverRef inDriver, AudioServerP
 
     gHostTicksPerFrame = host_ticks_per_frame(gSampleRate);
     gRing = calloc((size_t)kRingFrames * kMaxChannels, kBytesPerSample);
-    gLanes = calloc((size_t)kRingFrames * kLanes, kBytesPerSample);
+    gLanes = calloc((size_t)kRingFrames * kMaxLanes, kBytesPerSample);
+    gLaneStamps = calloc((size_t)kRingFrames, sizeof(UInt64));
     gKeyDirection = CFSTR("none");
     start_audible_timer();
-    return gRing != NULL && gLanes != NULL ? 0 : kAudioHardwareUnspecifiedError;
+    return gRing != NULL && gLanes != NULL && gLaneStamps != NULL ? 0 : kAudioHardwareUnspecifiedError;
 }
 
 static OSStatus ReQ_CreateDevice(AudioServerPlugInDriverRef inDriver, CFDictionaryRef inDescription, const AudioServerPlugInClientInfo* inClientInfo, AudioObjectID* outDeviceObjectID)
@@ -923,6 +954,8 @@ static OSStatus ReQ_PerformDeviceConfigurationChange(AudioServerPlugInDriverRef 
         // Stale frames at the old layout would read back as noise.
         pthread_mutex_lock(&gIOMutex);
         memset(gRing, 0, (size_t)kRingFrames * kMaxChannels * kBytesPerSample);
+        memset(gLanes, 0, (size_t)kRingFrames * kMaxLanes * kBytesPerSample);
+        memset(gLaneStamps, 0, (size_t)kRingFrames * sizeof(UInt64));
         pthread_mutex_unlock(&gIOMutex);
     }
     return 0;
@@ -1924,7 +1957,7 @@ static OSStatus get_stream_property(AudioObjectID inObjectID, const AudioObjectP
                 return kAudioHardwareBadPropertySizeError;
             }
             pthread_mutex_lock(&gStateMutex);
-            fill_format((AudioStreamBasicDescription*)outData, gSampleRate, theOutput ? gChannels : gChannels + kLanes);
+            fill_format((AudioStreamBasicDescription*)outData, gSampleRate, theOutput ? gChannels : gChannels + lane_count(gChannels));
             pthread_mutex_unlock(&gStateMutex);
             *outDataSize = sizeof(AudioStreamBasicDescription);
             return 0;
@@ -1946,7 +1979,7 @@ static OSStatus get_stream_property(AudioObjectID inObjectID, const AudioObjectP
                         continue;
                     }
                     // The loopback carries the lanes after the main channels.
-                    fill_format(&theFormats[theWritten].mFormat, kSampleRates[i], theOutput ? theChannels : theChannels + kLanes);
+                    fill_format(&theFormats[theWritten].mFormat, kSampleRates[i], theOutput ? theChannels : theChannels + lane_count(theChannels));
                     theFormats[theWritten].mSampleRateRange.mMinimum = kSampleRates[i];
                     theFormats[theWritten].mSampleRateRange.mMaximum = kSampleRates[i];
                     theWritten++;
@@ -1980,11 +2013,11 @@ static OSStatus set_stream_property(AudioObjectID inObjectID, const AudioObjectP
             UInt32 theChannels = theFormat->mChannelsPerFrame;
             if (inObjectID == kObjectID_Stream_Input)
             {
-                if (theChannels <= kLanes)
+                theChannels = loopback_main_channels(theChannels);
+                if (theChannels == 0)
                 {
                     return kAudioDeviceUnsupportedFormatError;
                 }
-                theChannels -= kLanes;
             }
             return request_format(theFormat->mSampleRate, theChannels);
         }
@@ -2469,9 +2502,10 @@ static OSStatus ReQ_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID i
     {
         gNumberTimeStamps = 0;
         gAnchorHostTime = mach_absolute_time();
-        gLastOutputSampleTime = 0.0;
+        atomic_store_explicit(&gLastOutputSampleTime, 0.0, memory_order_release);
         memset(gRing, 0, (size_t)kRingFrames * kMaxChannels * kBytesPerSample);
-        memset(gLanes, 0, (size_t)kRingFrames * kLanes * kBytesPerSample);
+        memset(gLanes, 0, (size_t)kRingFrames * kMaxLanes * kBytesPerSample);
+        memset(gLaneStamps, 0, (size_t)kRingFrames * sizeof(UInt64));
     }
 #if DEBUG
     atomic_store(&gSeenOperations, 0);
@@ -2615,13 +2649,28 @@ static void ring_copy(Float64 inSampleTime, UInt32 inFrames, UInt32 inChannels, 
     }
 }
 
+// The `inLanes` lanes for sample time `inTime`, to add onto: cleared first if
+// they still hold another time's audio (the first write this cycle, or a lap
+// ago). Only ever called from the output's IO thread.
+static Float32* lanes_for_write(UInt64 inTime, UInt32 inLanes)
+{
+    UInt64 theIndex = inTime % kRingFrames;
+    Float32* theLanes = gLanes + theIndex * inLanes;
+    if (gLaneStamps[theIndex] != inTime + 1)
+    {
+        memset(theLanes, 0, (size_t)inLanes * kBytesPerSample);
+        gLaneStamps[theIndex] = inTime + 1;
+    }
+    return theLanes;
+}
+
 // Adds a routed app's first `inWidth` channels onto its lanes at
 // `inSampleTime`. Added, not copied: several processes of one app share them.
 static void lanes_add(Float64 inSampleTime, UInt32 inFrames, UInt32 inChannels, const Float32* inBuffer, UInt32 inLane, UInt32 inWidth)
 {
     for (UInt32 f = 0; f < inFrames; f++)
     {
-        Float32* theLanes = gLanes + (((UInt64)inSampleTime + f) % kRingFrames) * kLanes + inLane;
+        Float32* theLanes = lanes_for_write((UInt64)inSampleTime + f, lane_count(inChannels)) + inLane;
         const Float32* theSource = inBuffer + (size_t)f * inChannels;
         for (UInt32 c = 0; c < inWidth; c++)
         {
@@ -2648,7 +2697,15 @@ static void route_block(struct Client* ioClient, SInt32 inLane, UInt32 inWidth, 
     Float32 theTarget = inLane == theLane ? 1.0f : 0.0f;
     Float32 theGain = ioClient->ioGain;
     UInt32 theWidth = ioClient->ioWidth < inChannels ? ioClient->ioWidth : inChannels;
-    theWidth = theWidth < kLanes - (UInt32)theLane ? theWidth : kLanes - (UInt32)theLane;
+    UInt32 theLanes = lane_count(inChannels);
+    if ((UInt32)theLane >= theLanes)
+    {
+        theWidth = 0;
+    }
+    else
+    {
+        theWidth = theWidth < theLanes - (UInt32)theLane ? theWidth : theLanes - (UInt32)theLane;
+    }
 
     // Settled on the lanes: the whole block goes there.
     if (theGain >= 1.0f && theTarget >= 1.0f)
@@ -2670,10 +2727,13 @@ static void route_block(struct Client* ioClient, SInt32 inLane, UInt32 inWidth, 
             theGain = theGain - theStep > theTarget ? theGain - theStep : theTarget;
         }
         Float32* theFrame = ioBuffer + (size_t)f * inChannels;
-        Float32* theLanes = gLanes + (((UInt64)inSampleTime + f) % kRingFrames) * kLanes + theLane;
-        for (UInt32 c = 0; c < theWidth; c++)
+        if (theWidth > 0)
         {
-            theLanes[c] += theFrame[c] * theGain;
+            Float32* theFrameLanes = lanes_for_write((UInt64)inSampleTime + f, theLanes) + theLane;
+            for (UInt32 c = 0; c < theWidth; c++)
+            {
+                theFrameLanes[c] += theFrame[c] * theGain;
+            }
         }
         for (UInt32 c = 0; c < inChannels; c++)
         {
@@ -2689,27 +2749,31 @@ static void route_block(struct Client* ioClient, SInt32 inLane, UInt32 inWidth, 
 }
 
 // Reads the loopback at `inSampleTime`: each frame's main channels from the
-// ring, then its lanes, which are cleared as they're read so the next lap
-// starts clean. With `inSilent`, the main channels are silence and the lanes
-// are only cleared.
+// ring, then its lanes, or silence where no routed app wrote this time. With
+// `inSilent`, all of it is silence. Reading changes nothing.
 static void loopback_read(Float64 inSampleTime, UInt32 inFrames, UInt32 inMain, Float32* outBuffer, bool inSilent)
 {
-    UInt32 theStride = inMain + kLanes;
+    UInt32 theLanes = lane_count(inMain);
+    UInt32 theStride = inMain + theLanes;
     for (UInt32 f = 0; f < inFrames; f++)
     {
-        UInt64 theFrame = ((UInt64)inSampleTime + f) % kRingFrames;
+        UInt64 theTime = (UInt64)inSampleTime + f;
+        UInt64 theFrame = theTime % kRingFrames;
         Float32* theOut = outBuffer + (size_t)f * theStride;
-        Float32* theLanes = gLanes + theFrame * kLanes;
         if (inSilent)
         {
             memset(theOut, 0, (size_t)theStride * kBytesPerSample);
+            continue;
+        }
+        memcpy(theOut, gRing + theFrame * inMain, (size_t)inMain * kBytesPerSample);
+        if (gLaneStamps[theFrame] == theTime + 1)
+        {
+            memcpy(theOut + inMain, gLanes + theFrame * theLanes, (size_t)theLanes * kBytesPerSample);
         }
         else
         {
-            memcpy(theOut, gRing + theFrame * inMain, (size_t)inMain * kBytesPerSample);
-            memcpy(theOut + inMain, theLanes, (size_t)kLanes * kBytesPerSample);
+            memset(theOut + inMain, 0, (size_t)theLanes * kBytesPerSample);
         }
-        memset(theLanes, 0, (size_t)kLanes * kBytesPerSample);
     }
 }
 
@@ -2762,14 +2826,15 @@ static OSStatus ReQ_DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioObje
             // Everything playing to "Re-Q", into the ring.
             raise_peak(&gPeakBits, block_peak(theBuffer, theSamples));
             ring_copy(inIOCycleInfo->mOutputTime.mSampleTime, inIOBufferFrameSize, theChannels, theBuffer, true);
-            gLastOutputSampleTime = inIOCycleInfo->mOutputTime.mSampleTime + inIOBufferFrameSize;
+            atomic_store_explicit(&gLastOutputSampleTime, inIOCycleInfo->mOutputTime.mSampleTime + inIOBufferFrameSize, memory_order_release);
             break;
         }
         case kAudioServerPlugInIOOperationReadInput:
         {
             // What was written for this stretch of time, or silence when
             // nothing has written it.
-            bool theSilent = gOutputIORunning == 0 || gLastOutputSampleTime - inIOBufferFrameSize < inIOCycleInfo->mInputTime.mSampleTime;
+            Float64 theWritten = atomic_load_explicit(&gLastOutputSampleTime, memory_order_acquire);
+            bool theSilent = gOutputIORunning == 0 || theWritten - inIOBufferFrameSize < inIOCycleInfo->mInputTime.mSampleTime;
             loopback_read(inIOCycleInfo->mInputTime.mSampleTime, inIOBufferFrameSize, theChannels, theBuffer, theSilent);
             break;
         }
