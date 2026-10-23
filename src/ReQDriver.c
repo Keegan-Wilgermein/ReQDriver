@@ -139,9 +139,14 @@ static pthread_mutex_t gStateMutex = PTHREAD_MUTEX_INITIALIZER;
 static UInt32 gRefCount = 0;
 static AudioServerPlugInHostRef gHost = NULL;
 
-// Format, shared by both devices.
+// Format: "Re-Q"'s, and the loopback's main channels and rate. They're the
+// same but for the moment between the host performing a change on one device
+// and on the other: each takes it in its own configuration change, so the
+// host always finds it changed there.
 static Float64 gSampleRate = 48000.0;
 static UInt32 gChannels = kDefaultChannels;
+static Float64 gLoopbackSampleRate = 48000.0;
+static UInt32 gLoopbackChannels = kDefaultChannels;
 static Float64 gRequestedSampleRate = 0.0;
 static UInt32 gRequestedChannels = 0;
 static Float64 gRateLock = 0.0;
@@ -304,11 +309,23 @@ static UInt32 lane_count(UInt32 inChannels)
     return inChannels * kLaneApps < kMaxLanes ? inChannels * kLaneApps : kMaxLanes;
 }
 
-// How many channels a device carries: the loopback has the lanes too. Read
-// with gStateMutex held, or where a stale count does no harm.
+// A device's rate and main channels. Read with gStateMutex held, or where a
+// stale value does no harm.
+static Float64 device_rate(AudioObjectID inDevice)
+{
+    return inDevice == kObjectID_Loopback ? gLoopbackSampleRate : gSampleRate;
+}
+
+static UInt32 device_main_channels(AudioObjectID inDevice)
+{
+    return inDevice == kObjectID_Loopback ? gLoopbackChannels : gChannels;
+}
+
+// How many channels a device carries: the loopback has the lanes too.
 static UInt32 device_channels(AudioObjectID inDevice)
 {
-    return inDevice == kObjectID_Loopback ? gChannels + lane_count(gChannels) : gChannels;
+    UInt32 theMain = device_main_channels(inDevice);
+    return inDevice == kObjectID_Loopback ? theMain + lane_count(theMain) : theMain;
 }
 
 // The main channels of a loopback `inTotal` wide, or 0 when no count gives it.
@@ -733,7 +750,7 @@ static OSStatus request_format(Float64 inRate, UInt32 inChannels)
         return kAudioDeviceUnsupportedFormatError;
     }
     pthread_mutex_lock(&gStateMutex);
-    bool theChanges = inRate != gSampleRate || inChannels != gChannels;
+    bool theChanges = inRate != gSampleRate || inChannels != gChannels || inRate != gLoopbackSampleRate || inChannels != gLoopbackChannels;
     gRequestedSampleRate = inRate;
     gRequestedChannels = inChannels;
     pthread_mutex_unlock(&gStateMutex);
@@ -833,6 +850,8 @@ static OSStatus ReQ_Initialize(AudioServerPlugInDriverRef inDriver, AudioServerP
     }
     load_layout();
 
+    gLoopbackSampleRate = gSampleRate;
+    gLoopbackChannels = gChannels;
     gHostTicksPerFrame = host_ticks_per_frame(gSampleRate);
     gRing = calloc((size_t)kRingFrames * kMaxChannels, kBytesPerSample);
     gLanes = calloc((size_t)kRingFrames * kMaxLanes, kBytesPerSample);
@@ -929,23 +948,27 @@ static OSStatus ReQ_PerformDeviceConfigurationChange(AudioServerPlugInDriverRef 
         return 0;
     }
     // The host has stopped this device's IO. Both devices ask for the change
-    // together; whichever is performed first applies it, the second finds it
-    // already done. The host works out and announces the standard properties
+    // together, and each takes it here, in its own change, so the host finds
+    // its format changed whichever it performs first. The clock moves with
+    // the first. The host works out and announces the standard properties
     // that changed.
+    bool theLoopback = inDeviceObjectID == kObjectID_Loopback;
     pthread_mutex_lock(&gStateMutex);
+    Float64* theRate = theLoopback ? &gLoopbackSampleRate : &gSampleRate;
+    UInt32* theChannels = theLoopback ? &gLoopbackChannels : &gChannels;
     bool theChanged = false;
-    if (gRequestedSampleRate != 0.0 && gRequestedSampleRate != gSampleRate && is_allowed_rate(gRequestedSampleRate))
+    if (gRequestedSampleRate != 0.0 && gRequestedSampleRate != *theRate && is_allowed_rate(gRequestedSampleRate))
     {
-        gSampleRate = gRequestedSampleRate;
-        gHostTicksPerFrame = host_ticks_per_frame(gSampleRate);
-        store_number(CFSTR("sample rate"), kCFNumberFloat64Type, &gSampleRate);
+        *theRate = gRequestedSampleRate;
+        gHostTicksPerFrame = host_ticks_per_frame(gRequestedSampleRate);
+        store_number(CFSTR("sample rate"), kCFNumberFloat64Type, &gRequestedSampleRate);
         theChanged = true;
     }
-    if (gRequestedChannels != 0 && gRequestedChannels != gChannels)
+    if (gRequestedChannels != 0 && gRequestedChannels != *theChannels)
     {
-        gChannels = gRequestedChannels;
-        SInt32 theChannels = (SInt32)gChannels;
-        store_number(CFSTR("channels"), kCFNumberSInt32Type, &theChannels);
+        *theChannels = gRequestedChannels;
+        SInt32 theStored = (SInt32)gRequestedChannels;
+        store_number(CFSTR("channels"), kCFNumberSInt32Type, &theStored);
         theChanged = true;
     }
     pthread_mutex_unlock(&gStateMutex);
@@ -1599,7 +1622,7 @@ static OSStatus get_device_property(AudioObjectID inObjectID, const AudioObjectP
             return 0;
         case kAudioDevicePropertyNominalSampleRate:
             pthread_mutex_lock(&gStateMutex);
-            *(Float64*)outData = gSampleRate;
+            *(Float64*)outData = device_rate(inObjectID);
             pthread_mutex_unlock(&gStateMutex);
             *outDataSize = sizeof(Float64);
             return 0;
@@ -1654,7 +1677,7 @@ static OSStatus get_device_property(AudioObjectID inObjectID, const AudioObjectP
             for (UInt32 i = 0; i < theChannels; i++)
             {
                 // The loopback's lanes after the speakers are plain channels.
-                theLayout->mChannelDescriptions[i].mChannelLabel = i < gChannels ? gLayout[i] : (kAudioChannelLabel_Discrete_0 | i);
+                theLayout->mChannelDescriptions[i].mChannelLabel = i < device_main_channels(inObjectID) ? gLayout[i] : (kAudioChannelLabel_Discrete_0 | i);
                 theLayout->mChannelDescriptions[i].mChannelFlags = 0;
                 theLayout->mChannelDescriptions[i].mCoordinates[0] = 0;
                 theLayout->mChannelDescriptions[i].mCoordinates[1] = 0;
@@ -1707,7 +1730,7 @@ static OSStatus set_device_property(AudioObjectID inObjectID, const AudioObjectP
                 return kAudioHardwareBadPropertySizeError;
             }
             pthread_mutex_lock(&gStateMutex);
-            UInt32 theChannels = gChannels;
+            UInt32 theChannels = device_main_channels(inObjectID);
             pthread_mutex_unlock(&gStateMutex);
             return request_format(*(const Float64*)inData, theChannels);
         }
@@ -1964,7 +1987,7 @@ static OSStatus get_stream_property(AudioObjectID inObjectID, const AudioObjectP
                 return kAudioHardwareBadPropertySizeError;
             }
             pthread_mutex_lock(&gStateMutex);
-            fill_format((AudioStreamBasicDescription*)outData, gSampleRate, theOutput ? gChannels : gChannels + lane_count(gChannels));
+            fill_format((AudioStreamBasicDescription*)outData, theOutput ? gSampleRate : gLoopbackSampleRate, theOutput ? gChannels : gLoopbackChannels + lane_count(gLoopbackChannels));
             pthread_mutex_unlock(&gStateMutex);
             *outDataSize = sizeof(AudioStreamBasicDescription);
             return 0;
@@ -2795,8 +2818,8 @@ static OSStatus ReQ_DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioObje
     {
         return kAudioHardwareIllegalOperationError;
     }
-    // The output's main channels; the loopback also carries the lanes.
-    UInt32 theChannels = gChannels;
+    // The device's main channels; the loopback also carries the lanes.
+    UInt32 theChannels = device_main_channels(inDeviceObjectID);
     UInt32 theSamples = inIOBufferFrameSize * device_channels(inDeviceObjectID);
     Float32* theBuffer = (Float32*)ioMainBuffer;
 #if DEBUG
