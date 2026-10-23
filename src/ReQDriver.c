@@ -166,13 +166,17 @@ static Float32 gVolume = 0.999f;
 static UInt32 gMute = 0;
 static UInt64 gSettleGeneration = 0;
 
-// Timing, shared so the loopback reads exactly what the output wrote.
+// Timing, shared so the loopback reads exactly what the output wrote. The
+// running counts change under gIOMutex and are read anywhere without it.
 static pthread_mutex_t gIOMutex = PTHREAD_MUTEX_INITIALIZER;
-static UInt32 gOutputIORunning = 0;
-static UInt32 gLoopbackIORunning = 0;
+static _Atomic UInt32 gOutputIORunning = 0;
+static _Atomic UInt32 gLoopbackIORunning = 0;
 static Float64 gHostTicksPerFrame = 0.0;
 static UInt64 gNumberTimeStamps = 0;
 static UInt64 gAnchorHostTime = 0;
+// Changes whenever the timeline starts again (a new rate), so the host takes
+// the next time stamp as a new timeline rather than a jump in this one.
+static UInt64 gTimelineSeed = 1;
 // The end of the last block written to the ring. Stored (release) after the
 // ring and lanes are written, and loaded (acquire) before the loopback reads
 // them, so the reader sees every write up to it.
@@ -180,18 +184,27 @@ static _Atomic(Float64) gLastOutputSampleTime = 0.0;
 
 // The ring: kRingFrames of up to kMaxChannels, laid out at the live channel
 // count. Allocated once at full size, so a channel change can't leave a reader
-// past its end.
+// past its end. Each frame is stamped as it's written (see stamp_for), and the
+// loopback reads a frame whose stamp isn't its own time as silence.
 static Float32* gRing = NULL;
+static UInt64* gRingStamps = NULL;
 
 // The lanes: kRingFrames of up to kMaxLanes, laid out at the live lane count
 // (allocated once at full size, like the ring), written (added) by routed
-// apps at their output time. Each frame is stamped with the sample time it holds (+1, so 0
-// is never written): the first write for a new time clears it, and the
-// loopback reads a frame whose stamp isn't its own time as silence. Nothing
-// depends on the reader clearing them, so a skipped or late cycle on either
-// side can't leave a lap-old block to play again.
+// apps at their output time. Each frame is stamped like the ring's: the first
+// write for a new time clears it, and the loopback reads a frame whose stamp
+// isn't its own time as silence. Nothing depends on the reader clearing them,
+// so a skipped or late cycle on either side can't leave a lap-old block to
+// play again.
 static Float32* gLanes = NULL;
 static UInt64* gLaneStamps = NULL;
+
+// Moved on whenever what's in the ring and lanes stops being playable (IO
+// starting from cold, a new format), which makes every stamp in them stale at
+// once, with nothing cleared.
+static _Atomic UInt64 gStampEpoch = 0;
+// Sample times stay under 2^52 (a century at 768 kHz); the epoch sits above.
+#define kStampEpochShift 52
 
 // Where routed apps go: each route's processes, and its lanes.
 struct Route
@@ -237,6 +250,22 @@ static dispatch_source_t gAudibleTimer = NULL;
 static _Atomic UInt32 gSeenOperations = 0;
 #endif
 static dispatch_queue_t gNotifyQueue = NULL;
+
+// Starts the clock's timeline at now. Holds gIOMutex.
+static void restart_timeline(void)
+{
+    gNumberTimeStamps = 0;
+    gAnchorHostTime = mach_absolute_time();
+    atomic_store_explicit(&gLastOutputSampleTime, 0.0, memory_order_release);
+}
+
+// What a ring or lane frame holding sample time `inTime` is stamped with: the
+// time + 1 (so 0, never written, is no time), and the epoch it was written in.
+static UInt64 stamp_for(UInt64 inTime)
+{
+    UInt64 theEpoch = atomic_load_explicit(&gStampEpoch, memory_order_acquire);
+    return (inTime + 1) | (theEpoch << kStampEpochShift);
+}
 
 //==================================================================================================
 #pragma mark Prototypes
@@ -854,11 +883,13 @@ static OSStatus ReQ_Initialize(AudioServerPlugInDriverRef inDriver, AudioServerP
     gLoopbackChannels = gChannels;
     gHostTicksPerFrame = host_ticks_per_frame(gSampleRate);
     gRing = calloc((size_t)kRingFrames * kMaxChannels, kBytesPerSample);
+    gRingStamps = calloc((size_t)kRingFrames, sizeof(UInt64));
     gLanes = calloc((size_t)kRingFrames * kMaxLanes, kBytesPerSample);
     gLaneStamps = calloc((size_t)kRingFrames, sizeof(UInt64));
     gKeyDirection = CFSTR("none");
     start_audible_timer();
-    return gRing != NULL && gLanes != NULL && gLaneStamps != NULL ? 0 : kAudioHardwareUnspecifiedError;
+    bool theAllocated = gRing != NULL && gRingStamps != NULL && gLanes != NULL && gLaneStamps != NULL;
+    return theAllocated ? 0 : kAudioHardwareUnspecifiedError;
 }
 
 static OSStatus ReQ_CreateDevice(AudioServerPlugInDriverRef inDriver, CFDictionaryRef inDescription, const AudioServerPlugInClientInfo* inClientInfo, AudioObjectID* outDeviceObjectID)
@@ -957,10 +988,11 @@ static OSStatus ReQ_PerformDeviceConfigurationChange(AudioServerPlugInDriverRef 
     Float64* theRate = theLoopback ? &gLoopbackSampleRate : &gSampleRate;
     UInt32* theChannels = theLoopback ? &gLoopbackChannels : &gChannels;
     bool theChanged = false;
+    Float64 theTicks = 0.0;
     if (gRequestedSampleRate != 0.0 && gRequestedSampleRate != *theRate && is_allowed_rate(gRequestedSampleRate))
     {
         *theRate = gRequestedSampleRate;
-        gHostTicksPerFrame = host_ticks_per_frame(gRequestedSampleRate);
+        theTicks = host_ticks_per_frame(gRequestedSampleRate);
         store_number(CFSTR("sample rate"), kCFNumberFloat64Type, &gRequestedSampleRate);
         theChanged = true;
     }
@@ -974,12 +1006,19 @@ static OSStatus ReQ_PerformDeviceConfigurationChange(AudioServerPlugInDriverRef 
     pthread_mutex_unlock(&gStateMutex);
     if (theChanged)
     {
-        // Stale frames at the old layout would read back as noise.
         pthread_mutex_lock(&gIOMutex);
-        memset(gRing, 0, (size_t)kRingFrames * kMaxChannels * kBytesPerSample);
-        memset(gLanes, 0, (size_t)kRingFrames * kMaxLanes * kBytesPerSample);
-        memset(gLaneStamps, 0, (size_t)kRingFrames * sizeof(UInt64));
+        // A new rate starts the clock again from now, on a new timeline,
+        // rather than stretching the old one from its anchor. Only the first
+        // device to take the rate moves it.
+        if (theTicks != 0.0 && theTicks != gHostTicksPerFrame)
+        {
+            gHostTicksPerFrame = theTicks;
+            restart_timeline();
+            ++gTimelineSeed;
+        }
         pthread_mutex_unlock(&gIOMutex);
+        // Stale frames at the old layout would read back as noise.
+        atomic_fetch_add_explicit(&gStampEpoch, 1, memory_order_release);
     }
     return 0;
 }
@@ -1344,11 +1383,12 @@ static UInt32 layout_size(UInt32 inChannels)
 }
 
 // Whether the rate lock hides every other rate from `inObjectID`: it does
-// from what apps see, but not from the hidden loopback, which only Re-Q reads
-// and which still refuses any other rate.
+// from what apps see, but not from the hidden loopback or its stream, which
+// only Re-Q reads and which still refuse any other rate. The host can build a
+// device's rates from its stream's formats, so both list them all.
 static bool rates_locked(AudioObjectID inObjectID)
 {
-    return gRateLock != 0.0 && inObjectID != kObjectID_Loopback;
+    return gRateLock != 0.0 && inObjectID != kObjectID_Loopback && inObjectID != kObjectID_Stream_Input;
 }
 
 static UInt32 allowed_rate_count(bool inLocked)
@@ -1599,9 +1639,7 @@ static OSStatus get_device_property(AudioObjectID inObjectID, const AudioObjectP
             *outDataSize = sizeof(UInt32);
             return 0;
         case kAudioDevicePropertyDeviceIsRunning:
-            pthread_mutex_lock(&gIOMutex);
-            *(UInt32*)outData = (theOutput ? gOutputIORunning : gLoopbackIORunning) > 0;
-            pthread_mutex_unlock(&gIOMutex);
+            *(UInt32*)outData = atomic_load_explicit(theOutput ? &gOutputIORunning : &gLoopbackIORunning, memory_order_relaxed) > 0;
             *outDataSize = sizeof(UInt32);
             return 0;
         case kAudioDevicePropertyDeviceCanBeDefaultDevice:
@@ -1839,7 +1877,6 @@ static OSStatus set_device_property(AudioObjectID inObjectID, const AudioObjectP
                       {kAudioStreamPropertyAvailableVirtualFormats, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
                   };
                   notify(kObjectID_Stream_Output, 2, theFormats);
-                  notify(kObjectID_Stream_Input, 2, theFormats);
                 });
                 // Locking to another rate moves there.
                 if (theRate != 0.0 && theRate != theCurrent)
@@ -1898,7 +1935,7 @@ static OSStatus is_stream_property_settable(const AudioObjectPropertyAddress* in
     return 0;
 }
 
-static OSStatus get_stream_property_size(const AudioObjectPropertyAddress* inAddress, UInt32* outDataSize)
+static OSStatus get_stream_property_size(AudioObjectID inObjectID, const AudioObjectPropertyAddress* inAddress, UInt32* outDataSize)
 {
     switch (inAddress->mSelector)
     {
@@ -1929,7 +1966,7 @@ static OSStatus get_stream_property_size(const AudioObjectPropertyAddress* inAdd
         case kAudioStreamPropertyAvailableVirtualFormats:
         case kAudioStreamPropertyAvailablePhysicalFormats:
             pthread_mutex_lock(&gStateMutex);
-            *outDataSize = kMaxChannels * allowed_rate_count(gRateLock != 0.0) * sizeof(AudioStreamRangedDescription);
+            *outDataSize = kMaxChannels * allowed_rate_count(rates_locked(inObjectID)) * sizeof(AudioStreamRangedDescription);
             pthread_mutex_unlock(&gStateMutex);
             return 0;
     }
@@ -2004,7 +2041,7 @@ static OSStatus get_stream_property(AudioObjectID inObjectID, const AudioObjectP
             {
                 for (UInt32 i = 0; i < kSampleRateCount && theWritten < theCount; i++)
                 {
-                    if (gRateLock != 0.0 && kSampleRates[i] != gRateLock)
+                    if (rates_locked(inObjectID) && kSampleRates[i] != gRateLock)
                     {
                         continue;
                     }
@@ -2422,7 +2459,7 @@ static OSStatus ReQ_GetPropertyDataSize(AudioServerPlugInDriverRef inDriver, Aud
     }
     if (is_stream(inObjectID))
     {
-        return get_stream_property_size(inAddress, outDataSize);
+        return get_stream_property_size(inObjectID, inAddress, outDataSize);
     }
     if (is_control(inObjectID))
     {
@@ -2527,28 +2564,18 @@ static OSStatus ReQ_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID i
         return kAudioHardwareBadObjectError;
     }
     pthread_mutex_lock(&gIOMutex);
-    // The first IO on either device starts the shared clock.
-    if (gOutputIORunning == 0 && gLoopbackIORunning == 0)
+    // The first IO on either device starts the shared clock, with nothing in
+    // the ring or lanes playable.
+    if (atomic_load(&gOutputIORunning) == 0 && atomic_load(&gLoopbackIORunning) == 0)
     {
-        gNumberTimeStamps = 0;
-        gAnchorHostTime = mach_absolute_time();
-        atomic_store_explicit(&gLastOutputSampleTime, 0.0, memory_order_release);
-        memset(gRing, 0, (size_t)kRingFrames * kMaxChannels * kBytesPerSample);
-        memset(gLanes, 0, (size_t)kRingFrames * kMaxLanes * kBytesPerSample);
-        memset(gLaneStamps, 0, (size_t)kRingFrames * sizeof(UInt64));
+        restart_timeline();
+        atomic_fetch_add_explicit(&gStampEpoch, 1, memory_order_release);
     }
 #if DEBUG
     atomic_store(&gSeenOperations, 0);
 #endif
     DebugMsg("StartIO on device %u", (unsigned)inDeviceObjectID);
-    if (inDeviceObjectID == kObjectID_Device)
-    {
-        gOutputIORunning++;
-    }
-    else
-    {
-        gLoopbackIORunning++;
-    }
+    atomic_fetch_add(inDeviceObjectID == kObjectID_Device ? &gOutputIORunning : &gLoopbackIORunning, 1);
     pthread_mutex_unlock(&gIOMutex);
     return 0;
 }
@@ -2561,16 +2588,10 @@ static OSStatus ReQ_StopIO(AudioServerPlugInDriverRef inDriver, AudioObjectID in
         return kAudioHardwareBadObjectError;
     }
     pthread_mutex_lock(&gIOMutex);
-    if (inDeviceObjectID == kObjectID_Device)
+    _Atomic UInt32* theRunning = inDeviceObjectID == kObjectID_Device ? &gOutputIORunning : &gLoopbackIORunning;
+    if (atomic_load(theRunning) > 0)
     {
-        if (gOutputIORunning > 0)
-        {
-            gOutputIORunning--;
-        }
-    }
-    else if (gLoopbackIORunning > 0)
-    {
-        gLoopbackIORunning--;
+        atomic_fetch_sub(theRunning, 1);
     }
     pthread_mutex_unlock(&gIOMutex);
     return 0;
@@ -2594,7 +2615,7 @@ static OSStatus ReQ_GetZeroTimeStamp(AudioServerPlugInDriverRef inDriver, AudioO
     }
     *outSampleTime = (Float64)(gNumberTimeStamps * kRingFrames);
     *outHostTime = gAnchorHostTime + (UInt64)((Float64)gNumberTimeStamps * theHostTicksPerRing);
-    *outSeed = 1;
+    *outSeed = gTimelineSeed;
     pthread_mutex_unlock(&gIOMutex);
     return 0;
 }
@@ -2655,7 +2676,7 @@ static Float32 block_peak(const Float32* inSamples, UInt32 inCount)
 }
 
 // Copies `inFrames` frames between a buffer and the ring at `inSampleTime`,
-// wrapping around the ring's end.
+// wrapping around the ring's end, stamping each frame written.
 static void ring_copy(Float64 inSampleTime, UInt32 inFrames, UInt32 inChannels, Float32* ioBuffer, bool inToRing)
 {
     UInt64 theStart = (UInt64)inSampleTime % kRingFrames;
@@ -2671,6 +2692,11 @@ static void ring_copy(Float64 inSampleTime, UInt32 inFrames, UInt32 inChannels, 
     {
         memcpy(theRingStart, ioBuffer, theFirst * theFrameBytes);
         memcpy(gRing, ioBuffer + (size_t)theFirst * inChannels, theSecond * theFrameBytes);
+        UInt64 theStamp = stamp_for((UInt64)inSampleTime);
+        for (UInt32 f = 0; f < inFrames; f++)
+        {
+            gRingStamps[(theStart + f) % kRingFrames] = theStamp + f;
+        }
     }
     else
     {
@@ -2686,10 +2712,11 @@ static Float32* lanes_for_write(UInt64 inTime, UInt32 inLanes)
 {
     UInt64 theIndex = inTime % kRingFrames;
     Float32* theLanes = gLanes + theIndex * inLanes;
-    if (gLaneStamps[theIndex] != inTime + 1)
+    UInt64 theStamp = stamp_for(inTime);
+    if (gLaneStamps[theIndex] != theStamp)
     {
         memset(theLanes, 0, (size_t)inLanes * kBytesPerSample);
-        gLaneStamps[theIndex] = inTime + 1;
+        gLaneStamps[theIndex] = theStamp;
     }
     return theLanes;
 }
@@ -2779,7 +2806,7 @@ static void route_block(struct Client* ioClient, SInt32 inLane, UInt32 inWidth, 
 }
 
 // Reads the loopback at `inSampleTime`: each frame's main channels from the
-// ring, then its lanes, or silence where no routed app wrote this time. With
+// ring and then its lanes, each silence where nothing wrote this time. With
 // `inSilent`, all of it is silence. Reading changes nothing.
 static void loopback_read(Float64 inSampleTime, UInt32 inFrames, UInt32 inMain, Float32* outBuffer, bool inSilent)
 {
@@ -2795,8 +2822,16 @@ static void loopback_read(Float64 inSampleTime, UInt32 inFrames, UInt32 inMain, 
             memset(theOut, 0, (size_t)theStride * kBytesPerSample);
             continue;
         }
-        memcpy(theOut, gRing + theFrame * inMain, (size_t)inMain * kBytesPerSample);
-        if (gLaneStamps[theFrame] == theTime + 1)
+        UInt64 theStamp = stamp_for(theTime);
+        if (gRingStamps[theFrame] == theStamp)
+        {
+            memcpy(theOut, gRing + theFrame * inMain, (size_t)inMain * kBytesPerSample);
+        }
+        else
+        {
+            memset(theOut, 0, (size_t)inMain * kBytesPerSample);
+        }
+        if (gLaneStamps[theFrame] == theStamp)
         {
             memcpy(theOut + inMain, gLanes + theFrame * theLanes, (size_t)theLanes * kBytesPerSample);
         }
@@ -2843,7 +2878,7 @@ static OSStatus ReQ_DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioObje
                 // while something reads them: with Re-Q gone, it's heard as
                 // normal.
                 SInt32 theLane = atomic_load_explicit(&theClient->lane, memory_order_acquire);
-                if (gLoopbackIORunning == 0)
+                if (atomic_load_explicit(&gLoopbackIORunning, memory_order_relaxed) == 0)
                 {
                     theLane = -1;
                 }
@@ -2864,7 +2899,7 @@ static OSStatus ReQ_DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioObje
             // What was written for this stretch of time, or silence when
             // nothing has written it.
             Float64 theWritten = atomic_load_explicit(&gLastOutputSampleTime, memory_order_acquire);
-            bool theSilent = gOutputIORunning == 0 || theWritten - inIOBufferFrameSize < inIOCycleInfo->mInputTime.mSampleTime;
+            bool theSilent = atomic_load_explicit(&gOutputIORunning, memory_order_relaxed) == 0 || theWritten - inIOBufferFrameSize < inIOCycleInfo->mInputTime.mSampleTime;
             loopback_read(inIOCycleInfo->mInputTime.mSampleTime, inIOBufferFrameSize, theChannels, theBuffer, theSilent);
             break;
         }
