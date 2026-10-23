@@ -1320,9 +1320,17 @@ static UInt32 layout_size(UInt32 inChannels)
     return (UInt32)(offsetof(AudioChannelLayout, mChannelDescriptions) + inChannels * sizeof(AudioChannelDescription));
 }
 
-static UInt32 allowed_rate_count(void)
+// Whether the rate lock hides every other rate from `inObjectID`: it does
+// from what apps see, but not from the hidden loopback, which only Re-Q reads
+// and which still refuses any other rate.
+static bool rates_locked(AudioObjectID inObjectID)
 {
-    return gRateLock != 0.0 ? 1 : (UInt32)kSampleRateCount;
+    return gRateLock != 0.0 && inObjectID != kObjectID_Loopback;
+}
+
+static UInt32 allowed_rate_count(bool inLocked)
+{
+    return inLocked ? 1 : (UInt32)kSampleRateCount;
 }
 
 static OSStatus get_device_property_size(AudioObjectID inObjectID, const AudioObjectPropertyAddress* inAddress, UInt32* outDataSize)
@@ -1380,7 +1388,7 @@ static OSStatus get_device_property_size(AudioObjectID inObjectID, const AudioOb
             return 0;
         case kAudioDevicePropertyAvailableNominalSampleRates:
             pthread_mutex_lock(&gStateMutex);
-            *outDataSize = allowed_rate_count() * sizeof(AudioValueRange);
+            *outDataSize = allowed_rate_count(rates_locked(inObjectID)) * sizeof(AudioValueRange);
             pthread_mutex_unlock(&gStateMutex);
             return 0;
         case kAudioDevicePropertyPreferredChannelsForStereo:
@@ -1603,7 +1611,7 @@ static OSStatus get_device_property(AudioObjectID inObjectID, const AudioObjectP
             UInt32 theWritten = 0;
             for (UInt32 i = 0; i < kSampleRateCount && theWritten < theCount; i++)
             {
-                if (gRateLock == 0.0 || kSampleRates[i] == gRateLock)
+                if (!rates_locked(inObjectID) || kSampleRates[i] == gRateLock)
                 {
                     theRanges[theWritten].mMinimum = kSampleRates[i];
                     theRanges[theWritten].mMaximum = kSampleRates[i];
@@ -1803,7 +1811,6 @@ static OSStatus set_device_property(AudioObjectID inObjectID, const AudioObjectP
                 outChangedAddresses[1] = (AudioObjectPropertyAddress){kAudioDevicePropertyAvailableNominalSampleRates, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
                 *outNumberPropertiesChanged = 2;
                 dispatch_async(gNotifyQueue, ^{
-                  notify_one(kObjectID_Loopback, kAudioDevicePropertyAvailableNominalSampleRates);
                   static const AudioObjectPropertyAddress theFormats[2] = {
                       {kAudioStreamPropertyAvailablePhysicalFormats, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
                       {kAudioStreamPropertyAvailableVirtualFormats, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
@@ -1899,7 +1906,7 @@ static OSStatus get_stream_property_size(const AudioObjectPropertyAddress* inAdd
         case kAudioStreamPropertyAvailableVirtualFormats:
         case kAudioStreamPropertyAvailablePhysicalFormats:
             pthread_mutex_lock(&gStateMutex);
-            *outDataSize = kMaxChannels * allowed_rate_count() * sizeof(AudioStreamRangedDescription);
+            *outDataSize = kMaxChannels * allowed_rate_count(gRateLock != 0.0) * sizeof(AudioStreamRangedDescription);
             pthread_mutex_unlock(&gStateMutex);
             return 0;
     }
