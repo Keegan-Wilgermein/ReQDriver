@@ -301,6 +301,10 @@ static void check_moving(UInt32 inBlocks, UInt32 inOverflow, Float32* outLeast, 
 //==================================================================================================
 #pragma mark Counting
 
+// The channels the app last asked about uses.
+static SInt32 gUsed[kMaxChannels];
+static UInt32 gUsedCount = 0;
+
 // Takes the timer's next look now, so what's reported is up to date.
 static void tick(void)
 {
@@ -309,7 +313,25 @@ static void tick(void)
     });
 }
 
-// An app's `channels` as 'ReQA' reports it, or -1 when it has none.
+// Checks an app's entry lists the channels it uses in order, `inHighest` last.
+static void check_used(CFDictionaryRef inEntry, SInt32 inHighest)
+{
+    CFArrayRef theUsed = CFDictionaryGetValue(inEntry, CFSTR("used"));
+    CHECK(theUsed != NULL, "no list of channels");
+    gUsedCount = 0;
+    SInt32 theLast = 0;
+    for (CFIndex i = 0; theUsed != NULL && i < CFArrayGetCount(theUsed); i++)
+    {
+        SInt32 theChannel = 0;
+        CHECK(number_value(CFArrayGetValueAtIndex(theUsed, i), kCFNumberSInt32Type, &theChannel) && theChannel > theLast, "%d after %d", (int)theChannel, (int)theLast);
+        theLast = theChannel;
+        gUsed[gUsedCount++] = theChannel;
+    }
+    CHECK(theLast == inHighest, "%d is listed last, not %d", (int)theLast, (int)inHighest);
+}
+
+// An app's `channels` as 'ReQA' reports it, or -1 when it has none, leaving
+// the ones it lists in gUsed.
 static SInt32 reported(UInt32 inApp, bool* outAudible)
 {
     AudioObjectPropertyAddress theAddress = {kReQProperty_AppsAudible, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
@@ -325,6 +347,7 @@ static SInt32 reported(UInt32 inApp, bool* outAudible)
         {
             number_value(CFDictionaryGetValue(theEntry, CFSTR("channels")), kCFNumberSInt32Type, &theAnswer);
             CHECK(CFEqual(CFDictionaryGetValue(theEntry, CFSTR("bundle")), CFSTR("test.app")), "wrong bundle");
+            check_used(theEntry, theAnswer);
             *outAudible = CFDictionaryGetValue(theEntry, CFSTR("audible")) == kCFBooleanTrue;
         }
     }
@@ -410,6 +433,85 @@ static void test_counting(void)
     play_filled(1, kMoveBlocks);
     tick();
     CHECK(reported(0, &theAudible) == 8, "a routed app reports %d", (int)reported(0, &theAudible));
+    end(1);
+}
+
+// Checks app 0 is reported to use just `inWanted`.
+static void check_uses(UInt32 inCount, const SInt32* inWanted)
+{
+    bool theAudible = false;
+    tick();
+    reported(0, &theAudible);
+    CHECK(gUsedCount == inCount && memcmp(gUsed, inWanted, inCount * sizeof(SInt32)) == 0, "%u channels are listed, not the %u wanted", (unsigned)gUsedCount, (unsigned)inCount);
+}
+
+// Plays a block of app 0 with sound on `inChannels`, counted from 1.
+static void play_on(UInt32 inCount, const SInt32* inChannels)
+{
+    memset(gApp[0], 0, sizeof(Float32) * kFrames * gWidth);
+    for (UInt32 i = 0; i < inCount; i++)
+    {
+        gApp[0][(i * 7 % kFrames) * gWidth + (UInt32)inChannels[i] - 1] = -0.5f;
+    }
+    play(1);
+}
+
+static void set_layout(UInt32 inCount, const AudioChannelLabel* inLabels)
+{
+    AudioChannelLayout* theLayout = calloc(1, layout_size(inCount));
+    theLayout->mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
+    theLayout->mNumberChannelDescriptions = inCount;
+    for (UInt32 i = 0; i < inCount; i++)
+    {
+        theLayout->mChannelDescriptions[i].mChannelLabel = inLabels[i];
+    }
+    AudioObjectPropertyAddress theAddress = {kAudioDevicePropertyPreferredChannelLayout, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain};
+    OSStatus theError = gInterface.SetPropertyData(gDriverRef, kObjectID_Device, 0, &theAddress, 0, NULL, layout_size(inCount), theLayout);
+    CHECK(theError == 0, "layout refused: %d", (int)theError);
+    free(theLayout);
+}
+
+static void test_listing(void)
+{
+    // 7.1.4 played to 9.1.6: neither the wide nor the middle roof speakers.
+    const SInt32 theRoom[] = {1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 15, 16};
+    begin("a list with gaps", 64, 1);
+    check_uses(0, NULL);
+    play_on(2, theRoom);
+    check_uses(2, theRoom);
+    play_on(12, theRoom);
+    check_uses(12, theRoom);
+    play_on(2, theRoom);
+    check_uses(12, theRoom);
+    end(1);
+
+    const SInt32 theEdges[] = {1, 64, 65, 128, 129, 256};
+    begin("a list at 256", 256, 1);
+    play_on(6, theEdges);
+    check_uses(6, theEdges);
+    end(1);
+
+    const AudioChannelLabel theLabels[] = {kAudioChannelLabel_Left, kAudioChannelLabel_Right, kAudioChannelLabel_Center};
+    const AudioChannelLabel theOthers[] = {kAudioChannelLabel_Center, kAudioChannelLabel_Left, kAudioChannelLabel_Right};
+    const SInt32 theOld[] = {1, 2};
+    const SInt32 theNew[] = {2, 3};
+    begin("another layout", 8, 1);
+    set_layout(3, theLabels);
+    gCountFrom = 0;
+    play_on(2, theOld);
+    check_uses(2, theOld);
+    set_layout(3, theLabels);
+    check_uses(2, theOld);
+
+    // Still on the old one's channels for a moment.
+    set_layout(3, theOthers);
+    bool theAudible = false;
+    CHECK(reported(0, &theAudible) == 0, "the old layout's channels are still listed");
+    play_on(2, theOld);
+    check_uses(0, NULL);
+    gCountFrom = 0;
+    play_on(2, theNew);
+    check_uses(2, theNew);
     end(1);
 }
 
@@ -573,6 +675,7 @@ int main(void)
     }
 
     test_counting();
+    test_listing();
     test_counts_apart();
     test_overflow();
     test_changes();

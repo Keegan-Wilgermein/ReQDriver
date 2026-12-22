@@ -20,7 +20,7 @@ It is not BlackHole and uses none of its name or branding.
 | `'ReQk'` | `{seq, direction, muted}`: the last volume or mute key press, as up, down or mute, and where the mute is now. `seq` counts presses, so repeats in the same direction all come through. |
 | `'ReQr'` | Rate lock, in Hz (0 = off). While locked, "Re-Q" offers only that rate (the hidden loopback and its stream still list every rate, for Re-Q's own picker), and both refuse any other rate. |
 | `'ReQa'` | Whether anything playing to the output is audible, above −80 dBFS, with a 150 ms hold. |
-| `'ReQA'` | Each app playing to the output: `{pid, bundle, audible, channels}`. `channels` is the highest channel it has put sound on (above −80 dBFS) since it started playing, counted from 1, or 0 before it has. It only rises, until the app stops and starts again. |
+| `'ReQA'` | Each app playing to the output: `{pid, bundle, audible, channels, used}`. `used` lists the channels it has put sound on (above −80 dBFS) since it started playing, counted from 1, and `channels` is the highest of them, or 0 before there are any. They only grow, until the app stops and starts again, or the channel layout changes: then they start again 2 seconds later, once apps have moved to the new one. |
 | `'ReQm'` | Apps routed onto their own lanes: an array of `{pids, lane, width}`. A routed app's first `width` channels are taken out of the mix and carried on lanes `lane…lane+width-1` of the loopback, after its main channels. Any channels past those stay in the mix. Routes only apply while the loopback is being read, so with nothing reading it every app is heard as normal. |
 | `'ReQv'` | The driver's version. |
 | Preferred channel layout | The speaker on each channel. Settable, and kept across restarts. |
