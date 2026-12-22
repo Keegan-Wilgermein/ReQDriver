@@ -8,6 +8,7 @@
 #   make pkg        a signed installer at build/ReQDriver.pkg, notarized when
 #                   NOTARY_KEYCHAIN_PROFILE is set (see `xcrun notarytool
 #                   store-credentials`)
+#   make test       build and run the tests on this Mac, without installing
 #   make clean
 #
 # Installing needs admin rights: see install.sh.
@@ -25,8 +26,11 @@ CFLAGS    := -arch arm64 -arch x86_64 -mmacosx-version-min=12.0 -std=c11 -O2 \
              -DREQ_VERSION=\"$(VERSION)\"
 LDFLAGS   := -bundle -framework CoreAudio -framework CoreFoundation -framework Accelerate \
              -exported_symbols_list src/exports.txt
+TESTFLAGS := -std=c11 -O1 -g -Wall -Wextra -Wno-unused-parameter -fsanitize=address,undefined \
+             -DREQ_VERSION=\"$(VERSION)\" \
+             -framework CoreAudio -framework CoreFoundation -framework Accelerate
 
-.PHONY: all debug sign notarize pkg clean
+.PHONY: all debug test sign notarize pkg clean
 
 all: $(BINARY) $(BUNDLE)/Contents/Info.plist $(BUNDLE)/Contents/Resources/ReQ.icns
 
@@ -44,6 +48,13 @@ $(BUNDLE)/Contents/Resources/ReQ.icns: resources/ReQ.icns
 $(BUNDLE)/Contents/Info.plist: Info.plist.in VERSION
 	@mkdir -p $(dir $@)
 	sed 's/@VERSION@/$(VERSION)/g' Info.plist.in > $@
+
+$(BUILD)/ReQDriverTests: tests/ReQDriverTests.c $(SOURCES) VERSION
+	@mkdir -p $(dir $@)
+	clang $(TESTFLAGS) -o $@ tests/ReQDriverTests.c
+
+test: $(BUILD)/ReQDriverTests
+	$(BUILD)/ReQDriverTests
 
 sign: all
 	@test -n "$(IDENTITY)" || (echo "No Developer ID Application identity found" && exit 1)

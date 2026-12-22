@@ -20,8 +20,8 @@ It is not BlackHole and uses none of its name or branding.
 | `'ReQk'` | `{seq, direction, muted}`: the last volume or mute key press, as up, down or mute, and where the mute is now. `seq` counts presses, so repeats in the same direction all come through. |
 | `'ReQr'` | Rate lock, in Hz (0 = off). While locked, "Re-Q" offers only that rate (the hidden loopback and its stream still list every rate, for Re-Q's own picker), and both refuse any other rate. |
 | `'ReQa'` | Whether anything playing to the output is audible, above −80 dBFS, with a 150 ms hold. |
-| `'ReQA'` | Each app playing to the output: `{pid, bundle, audible}`. |
-| `'ReQm'` | Apps routed onto their own lanes: an array of `{pids, lane, width}`. A routed app is taken out of the mix and carried on lanes `lane…lane+width-1` of the loopback, after its main channels. Routes only apply while the loopback is being read, so with nothing reading it every app is heard as normal. |
+| `'ReQA'` | Each app playing to the output: `{pid, bundle, audible, channels}`. `channels` is the highest channel it has put sound on (above −80 dBFS) since it started playing, counted from 1, or 0 before it has. It only rises, until the app stops and starts again. |
+| `'ReQm'` | Apps routed onto their own lanes: an array of `{pids, lane, width}`. A routed app's first `width` channels are taken out of the mix and carried on lanes `lane…lane+width-1` of the loopback, after its main channels. Any channels past those stay in the mix. Routes only apply while the loopback is being read, so with nothing reading it every app is heard as normal. |
 | `'ReQv'` | The driver's version. |
 | Preferred channel layout | The speaker on each channel. Settable, and kept across restarts. |
 | IO buffer size | Standard and handled by CoreAudio: set it per process on the loopback. |
@@ -33,8 +33,13 @@ find it with `kAudioHardwarePropertyTranslateUIDToDevice`.
 The loopback carries lanes after the output's channels: four times the
 output's channel count, at most 256, so four apps fit at the output's full
 width up to 64 channels (two at 128, one at 256). The lane count is the
-loopback's width minus the output's. Lanes nothing is routed to are silent,
-and a route past the lanes there are now carries nothing until it's set again.
+loopback's width minus the output's. Lanes nothing is routed to are silent.
+
+A route can be narrower than its app: channels past its width, or past the
+last lane, stay in the mix at full level, on the channels they were on. So an
+app routed past the lanes there are now is heard whole in the mix. A route that
+changes lane or width goes by way of the mix, 40 ms out and 40 ms back in, with
+nothing lost.
 
 The channel count and sample rate are kept across CoreAudio restarts. The
 latency and rate lock aren't, because they belong to whatever set them.
@@ -44,6 +49,7 @@ latency and rate lock aren't, because they belong to whatever set them.
 ```
 make            # build/ReQ.driver
 make debug      # with logging to the system log ("ReQDriver:")
+make test       # build and run the tests on this Mac, without installing
 make sign       # sign with your Developer ID Application identity
 make notarize   # sign, notarize and staple (needs NOTARY_KEYCHAIN_PROFILE)
 make pkg        # signed installer; notarized when NOTARY_KEYCHAIN_PROFILE is set

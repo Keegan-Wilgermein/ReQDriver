@@ -22,7 +22,8 @@
     - whether anything is playing ('ReQa'), and which apps are ('ReQA');
     - apps routed onto their own lanes ('ReQm'): taken out of the mix and
       carried on extra channels of the loopback, after the main ones, so
-      Re-Q can place each app on its own speakers;
+      Re-Q can place each app on its own speakers. Channels past an app's
+      lanes stay in the mix;
     - its version ('ReQv').
 */
 
@@ -30,6 +31,7 @@
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -71,7 +73,7 @@ enum
     kReQProperty_RateLock = 'ReQr',   // CFNumber, Hz: the only rate offered, or 0 for any
     kReQProperty_KeyEvent = 'ReQk',   // CFDictionary {seq, direction}: a refused volume key
     kReQProperty_Audible = 'ReQa',    // CFBoolean: whether anything is playing
-    kReQProperty_AppsAudible = 'ReQA', // CFArray of {pid, bundle, audible}: who is
+    kReQProperty_AppsAudible = 'ReQA', // CFArray of {pid, bundle, audible, channels}: who is
     kReQProperty_Routes = 'ReQm',     // CFArray of {pids, lane, width}: apps on their own lanes
     kReQProperty_Version = 'ReQv',    // CFString
 };
@@ -232,6 +234,11 @@ struct Client
     _Atomic UInt32 peakBits;
     bool audible;
     UInt64 lastLoud;
+    // The highest channel it has put sound on since its IO started, counted
+    // from 1 (0 for none): the IO thread raises loudChannels, and a timer
+    // copies it to channels, which is what 'ReQA' reports.
+    _Atomic UInt32 loudChannels;
+    UInt32 channels;
     // Its route: the first lane (-1 for none) and how many.
     _Atomic SInt32 lane;
     _Atomic UInt32 width;
@@ -576,6 +583,39 @@ static void raise_peak(_Atomic UInt32* ioPeak, Float32 inPeak)
     }
 }
 
+// Raises a client's highest channel with sound on to what this block has.
+// `inPeak` is the block's peak. Only channels above the count so far are
+// looked at, so a client already using every channel costs nothing.
+static void raise_channels(_Atomic UInt32* ioChannels, Float32 inPeak, const Float32* inBuffer, UInt32 inFrames, UInt32 inChannels)
+{
+    UInt32 theOld = atomic_load_explicit(ioChannels, memory_order_relaxed);
+    if (inPeak <= kAudiblePeak || theOld >= inChannels)
+    {
+        return;
+    }
+    UInt32 theNew = theOld;
+    for (UInt32 f = 0; f < inFrames && theNew < inChannels; f++)
+    {
+        const Float32* theFrame = inBuffer + (size_t)f * inChannels;
+        Float32 thePeak = 0.0f;
+        vDSP_maxmgv(theFrame + theNew, 1, &thePeak, inChannels - theNew);
+        if (thePeak > kAudiblePeak)
+        {
+            UInt32 theChannel = inChannels;
+            while (theChannel > theNew && !(fabsf(theFrame[theChannel - 1]) > kAudiblePeak))
+            {
+                theChannel--;
+            }
+            theNew = theChannel;
+        }
+    }
+    // Only from the count it started with: a restart in the meantime wins.
+    if (theNew > theOld)
+    {
+        atomic_compare_exchange_strong_explicit(ioChannels, &theOld, theNew, memory_order_relaxed, memory_order_relaxed);
+    }
+}
+
 static struct Client* find_client(UInt32 inClientID)
 {
     for (UInt32 i = 0; i < kMaxClients; i++)
@@ -665,7 +705,8 @@ static bool parse_routes(CFPropertyListRef inList, struct Route* outRoutes, UInt
 }
 
 // Turns the peaks the IO thread recorded into audible edges, holding a stop
-// for kAudibleHoldMs, and announces what changed.
+// for kAudibleHoldMs, takes each client's channel count, and announces what
+// changed.
 static void audible_tick(void)
 {
     UInt64 theNow = now_ms();
@@ -704,6 +745,12 @@ static void audible_tick(void)
         if (theClientAudible != theClient->audible)
         {
             theClient->audible = theClientAudible;
+            theAppsChanged = true;
+        }
+        UInt32 theClientChannels = atomic_load_explicit(&theClient->loudChannels, memory_order_relaxed);
+        if (theClientChannels != theClient->channels)
+        {
+            theClient->channels = theClientChannels;
             theAppsChanged = true;
         }
     }
@@ -760,6 +807,10 @@ static CFArrayRef copy_apps_audible(void)
         CFRelease(thePIDNumber);
         CFDictionarySetValue(theEntry, CFSTR("bundle"), theClient->bundle != NULL ? theClient->bundle : CFSTR(""));
         CFDictionarySetValue(theEntry, CFSTR("audible"), theClient->audible ? kCFBooleanTrue : kCFBooleanFalse);
+        SInt32 theChannels = (SInt32)theClient->channels;
+        CFNumberRef theChannelsNumber = CFNumberCreate(NULL, kCFNumberSInt32Type, &theChannels);
+        CFDictionarySetValue(theEntry, CFSTR("channels"), theChannelsNumber);
+        CFRelease(theChannelsNumber);
         CFArrayAppendValue(theArray, theEntry);
         CFRelease(theEntry);
     }
@@ -927,6 +978,8 @@ static OSStatus ReQ_AddDeviceClient(AudioServerPlugInDriverRef inDriver, AudioOb
             atomic_store_explicit(&theClient->peakBits, 0, memory_order_relaxed);
             theClient->audible = false;
             theClient->lastLoud = 0;
+            atomic_store_explicit(&theClient->loudChannels, 0, memory_order_relaxed);
+            theClient->channels = 0;
             theClient->ioLane = -1;
             theClient->ioWidth = 0;
             theClient->ioGain = 0.0f;
@@ -2558,10 +2611,15 @@ static OSStatus ReQ_SetPropertyData(AudioServerPlugInDriverRef inDriver, AudioOb
 
 static OSStatus ReQ_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, UInt32 inClientID)
 {
-#pragma unused(inClientID)
     if (inDriver != gDriverRef || !is_device(inDeviceObjectID))
     {
         return kAudioHardwareBadObjectError;
+    }
+    // A client starting to play counts its channels afresh.
+    struct Client* theClient = inDeviceObjectID == kObjectID_Device ? find_client(inClientID) : NULL;
+    if (theClient != NULL)
+    {
+        atomic_store_explicit(&theClient->loudChannels, 0, memory_order_relaxed);
     }
     pthread_mutex_lock(&gIOMutex);
     // The first IO on either device starts the shared clock, with nothing in
@@ -2721,54 +2779,67 @@ static Float32* lanes_for_write(UInt64 inTime, UInt32 inLanes)
     return theLanes;
 }
 
-// Adds a routed app's first `inWidth` channels onto its lanes at
-// `inSampleTime`. Added, not copied: several processes of one app share them.
-static void lanes_add(Float64 inSampleTime, UInt32 inFrames, UInt32 inChannels, const Float32* inBuffer, UInt32 inLane, UInt32 inWidth)
+// Moves a routed app's first `inWidth` channels onto its lanes at
+// `inSampleTime`, and clears them from the buffer; the rest are left for the
+// mix. Added, not copied: several processes of one app share them.
+static void lanes_move(Float64 inSampleTime, UInt32 inFrames, UInt32 inChannels, Float32* ioBuffer, UInt32 inLane, UInt32 inWidth)
 {
     for (UInt32 f = 0; f < inFrames; f++)
     {
         Float32* theLanes = lanes_for_write((UInt64)inSampleTime + f, lane_count(inChannels)) + inLane;
-        const Float32* theSource = inBuffer + (size_t)f * inChannels;
+        Float32* theSource = ioBuffer + (size_t)f * inChannels;
         for (UInt32 c = 0; c < inWidth; c++)
         {
             theLanes[c] += theSource[c];
+            theSource[c] = 0.0f;
         }
     }
 }
 
+// How many of a client's channels a route of `inWidth` lanes from `inLane`
+// carries: no more than it has, nor than the lanes there are from there.
+static UInt32 carried_width(SInt32 inLane, UInt32 inWidth, UInt32 inChannels)
+{
+    UInt32 theLanes = lane_count(inChannels);
+    if (inLane < 0 || (UInt32)inLane >= theLanes)
+    {
+        return 0;
+    }
+    UInt32 theWidth = inWidth < inChannels ? inWidth : inChannels;
+    return theWidth < theLanes - (UInt32)inLane ? theWidth : theLanes - (UInt32)inLane;
+}
+
 // Moves one block of a client between the mix and its lanes. It ramps from
-// where it is toward where it's wanted (lane `inLane`, or -1 for the mix) over
-// kRouteRampMs, and only changes lanes once it's fully back in the mix.
+// where it is toward where it's wanted (`inWidth` lanes from `inLane`, or -1
+// for the mix) over kRouteRampMs, and only takes other lanes, or another
+// number of them, once it's fully back in the mix. Channels past the ones its
+// lanes carry stay in the mix throughout, untouched.
 static void route_block(struct Client* ioClient, SInt32 inLane, UInt32 inWidth, Float64 inSampleTime, UInt32 inFrames, UInt32 inChannels, Float32* ioBuffer)
 {
-    if (inLane != ioClient->ioLane && ioClient->ioGain <= 0.0f)
+    bool theSame = inLane == ioClient->ioLane && carried_width(inLane, inWidth, inChannels) == carried_width(inLane, ioClient->ioWidth, inChannels);
+    if (theSame || ioClient->ioGain <= 0.0f)
     {
         ioClient->ioLane = inLane;
         ioClient->ioWidth = inWidth;
+        theSame = true;
     }
     SInt32 theLane = ioClient->ioLane;
     if (theLane < 0)
     {
         return;
     }
-    Float32 theTarget = inLane == theLane ? 1.0f : 0.0f;
+    Float32 theTarget = theSame ? 1.0f : 0.0f;
     Float32 theGain = ioClient->ioGain;
-    UInt32 theWidth = ioClient->ioWidth < inChannels ? ioClient->ioWidth : inChannels;
+    UInt32 theWidth = carried_width(theLane, ioClient->ioWidth, inChannels);
     UInt32 theLanes = lane_count(inChannels);
-    if ((UInt32)theLane >= theLanes)
-    {
-        theWidth = 0;
-    }
-    else
-    {
-        theWidth = theWidth < theLanes - (UInt32)theLane ? theWidth : theLanes - (UInt32)theLane;
-    }
 
-    // Settled on the lanes: the whole block goes there.
+    // Settled on the lanes: every channel they carry goes there whole.
     if (theGain >= 1.0f && theTarget >= 1.0f)
     {
-        lanes_add(inSampleTime, inFrames, inChannels, ioBuffer, (UInt32)theLane, theWidth);
-        vDSP_vclr(ioBuffer, 1, inFrames * inChannels);
+        if (theWidth > 0)
+        {
+            lanes_move(inSampleTime, inFrames, inChannels, ioBuffer, (UInt32)theLane, theWidth);
+        }
         return;
     }
 
@@ -2790,11 +2861,8 @@ static void route_block(struct Client* ioClient, SInt32 inLane, UInt32 inWidth, 
             for (UInt32 c = 0; c < theWidth; c++)
             {
                 theFrameLanes[c] += theFrame[c] * theGain;
+                theFrame[c] *= 1.0f - theGain;
             }
-        }
-        for (UInt32 c = 0; c < inChannels; c++)
-        {
-            theFrame[c] *= 1.0f - theGain;
         }
     }
     ioClient->ioGain = theGain;
@@ -2869,14 +2937,17 @@ static OSStatus ReQ_DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioObje
     {
         case kAudioServerPlugInIOOperationProcessOutput:
         {
-            // One app's audio, before the mix: note how loud it is.
+            // One app's audio, before the mix: note how loud it is, and how
+            // many channels it uses.
             struct Client* theClient = find_client(inClientID);
             if (theClient != NULL)
             {
-                raise_peak(&theClient->peakBits, block_peak(theBuffer, theSamples));
-                // A routed app goes onto its lanes instead of the mix, but only
-                // while something reads them: with Re-Q gone, it's heard as
-                // normal.
+                Float32 thePeak = block_peak(theBuffer, theSamples);
+                raise_channels(&theClient->loudChannels, thePeak, theBuffer, inIOBufferFrameSize, theChannels);
+                raise_peak(&theClient->peakBits, thePeak);
+                // A routed app goes onto its lanes instead of the mix, as many
+                // channels as they carry, but only while something reads them:
+                // with Re-Q gone, it's heard as normal.
                 SInt32 theLane = atomic_load_explicit(&theClient->lane, memory_order_acquire);
                 if (atomic_load_explicit(&gLoopbackIORunning, memory_order_relaxed) == 0)
                 {
